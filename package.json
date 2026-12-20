@@ -1,0 +1,44 @@
+{
+  "name": "dsh-upgrade-center",
+  "version": "0.3.0",
+  "private": true,
+  "license": "MIT",
+  "author": "elexstra",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/elexstra/dsh-upgrade-center.git"
+  },
+  "homepage": "https://github.com/elexstra/dsh-upgrade-center#readme",
+  "bugs": {
+    "url": "https://github.com/elexstra/dsh-upgrade-center/issues"
+  },
+  "keywords": ["deepseek-harness", "dsh", "dsh-plugin", "plugin-manager", "auto-update"],
+  "description": "Upgrade tab for DSH plugin manager with idle-gated auto-updates, including major versions, and rollback.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-primitives",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
+    }
+  },
+  "meta": {
+    "title": "升级中心",
+    "description": "在插件管理里汇总哪些插件有新版本，标出可自动更新与需手动处理的个数"
+  }
+}

@@ -1,0 +1,5 @@
+# dsh-upgrade-center bundle patch: mounts the Host half that serves
+# /api/upgrade-center. The Client half rides the same package's dsh.client entry.
+- insert:
+    - id: upgrade-center
+      name: 'dsh-upgrade-center'
