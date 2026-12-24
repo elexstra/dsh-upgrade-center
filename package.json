@@ -2,7 +2,7 @@
   "name": "dsh-upgrade-center",
   "version": "0.3.0",
   "private": true,
-  "license": "MIT",
+  "license": "LicenseRef-MITNC-1.0",
   "author": "elexstra",
   "repository": {
     "type": "git",

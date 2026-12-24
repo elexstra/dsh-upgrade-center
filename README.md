@@ -43,4 +43,4 @@ node verify.mjs
 
 ## 许可
 
-[MIT](LICENSE)
+[MITNC-1.0 (MIT + NO CLAUDE License)](LICENSE)
