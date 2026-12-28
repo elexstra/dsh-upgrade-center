@@ -9,6 +9,8 @@ import { pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 import { gzipSync } from 'node:zlib'
 import { createIdleMonitor } from './lib/idle.js'
+import { readDshRuntimeVersion } from './lib/index.js'
+import { readJson, readJsonSync } from './lib/json.js'
 import { bumpKind, compareVersions, satisfiesRange } from './lib/semver.js'
 import { createUpgradeStore } from './lib/store.js'
 import { downloadAndStage, parseTar, verifyIntegrity } from './lib/tarball.js'
@@ -120,6 +122,101 @@ try {
   check('satisfiesRange fails below min', !satisfiesRange('20.0.0', '>=24.0.0'))
   check('satisfiesRange prerelease blocks cross-tuple >=24 <25', !satisfiesRange('25.0.0-alpha.1', '>=24.0.0 <25.0.0'))
   check('satisfiesRange prerelease allows matching tuple in || clause', satisfiesRange('0.3.0-rc.3', '>=0.2.2-rc.1 <0.3.0-0 || >=0.3.0-alpha.1 <0.4.0-0'))
+  // A range that declares a prerelease boundary admits prereleases inside it.
+  const crossSegmentRange = '>=0.2.1-rc.2 <0.4.0-0'
+  for (const version of ['0.3.0-rc.3', '0.2.2-rc.5', '0.3.9-rc.1', '0.2.1-rc.2', '0.3.10']) {
+    check(`satisfiesRange admits prerelease inside declared range ${version}`, satisfiesRange(version, crossSegmentRange))
+  }
+  for (const version of ['0.2.1-rc.1', '0.2.0-rc.1', '0.4.0-0', '0.4.0-rc.1', '0.4.0', '0.4.1-alpha.1']) {
+    check(`satisfiesRange rejects version outside declared range ${version}`, !satisfiesRange(version, crossSegmentRange))
+  }
+  check('satisfiesRange without prerelease boundary still rejects prerelease', !satisfiesRange('24.5.0-alpha.1', '>=24.0.0 <25.0.0'))
+  // '*' and the empty range match any release but never a prerelease (npm semver).
+  check("satisfiesRange '*' admits a release", satisfiesRange('1.2.3', '*'))
+  check("satisfiesRange '*' rejects a prerelease", !satisfiesRange('1.2.3-rc.1', '*'))
+  check("satisfiesRange '' admits a release", satisfiesRange('1.2.3', ''))
+  check("satisfiesRange '' rejects a prerelease", !satisfiesRange('1.2.3-rc.1', ''))
+  check('satisfiesRange whitespace-only range rejects a prerelease', !satisfiesRange('1.2.3-rc.1', '   '))
+  // '||' branches stay independent: the bare '*' branch rejects prereleases, while a branch
+  // that declares a prerelease boundary still admits them. (npm collapses a range containing
+  // a bare '*' branch to '*', so npm answers false for 2.0.0-rc.1 here; see semver-matrix.out.txt.)
+  check("satisfiesRange '* || pre-boundary' admits via the pre branch", satisfiesRange('2.0.0-rc.1', '* || >=2.0.0-rc.1'))
+  check("satisfiesRange '* || pre-boundary' rejects a prerelease outside the pre branch", !satisfiesRange('1.5.0-rc.1', '* || >=2.0.0-rc.1'))
+  check("satisfiesRange '* || pre-boundary' admits a release", satisfiesRange('1.5.0', '* || >=2.0.0-rc.1'))
+  check("satisfiesRange '*' branch does not cancel a declared prerelease range", satisfiesRange('0.3.0-rc.3', '* || >=0.2.1-rc.2 <0.4.0-0'))
+
+  // 1b. Runtime version source: engines.dsh describes the DSH runtime, not a desktop shell.
+  {
+    const shellDir = join(root, 'anchor-shell')
+    mkdirSync(join(shellDir, 'node_modules', '@deepseek-ai', 'dsh'), { recursive: true })
+    writeFileSync(join(shellDir, 'package.json'), JSON.stringify({ name: 'dsh-desktop-next', version: '2.0.29-next' }))
+    writeFileSync(join(shellDir, 'node_modules', '@deepseek-ai', 'dsh', 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.3.0-rc.3' }))
+    eq('readDshRuntimeVersion reads the bundled runtime, not the shell',
+      readDshRuntimeVersion({ get: () => ({ installAnchor: join(shellDir, 'package.json') }) }), '0.3.0-rc.3')
+    const runtimeDir = join(root, 'anchor-runtime')
+    mkdirSync(runtimeDir, { recursive: true })
+    writeFileSync(join(runtimeDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh', version: '0.2.1-rc.2' }))
+    eq('readDshRuntimeVersion reads a runtime anchor directly',
+      readDshRuntimeVersion({ get: () => ({ installAnchor: join(runtimeDir, 'package.json') }) }), '0.2.1-rc.2')
+    const emptyDir = join(root, 'anchor-empty')
+    mkdirSync(emptyDir, { recursive: true })
+    const savedDshVersion = process.env.DSH_VERSION
+    process.env.DSH_VERSION = '9.9.9-env'
+    eq('readDshRuntimeVersion falls back to DSH_VERSION',
+      readDshRuntimeVersion({ get: () => ({ installAnchor: join(emptyDir, 'package.json') }) }), '9.9.9-env')
+    if (savedDshVersion === undefined) delete process.env.DSH_VERSION
+    else process.env.DSH_VERSION = savedDshVersion
+  }
+
+  // 1c. Shared JSON reading (lib/json.js): a malformed or missing file yields null, a valid
+  // file yields the parsed value, and the async and sync variants agree on every fixture.
+  {
+    const jsonDir = join(root, 'json-read')
+    mkdirSync(jsonDir, { recursive: true })
+    const objectFile = join(jsonDir, 'object.json')
+    const arrayFile = join(jsonDir, 'array.json')
+    const brokenFile = join(jsonDir, 'broken.json')
+    const missingFile = join(jsonDir, 'missing.json')
+    const emptyFile = join(jsonDir, 'empty.json')
+    const objectValue = { name: 'demo-pkg', nested: { list: [1, 2] } }
+    const arrayValue = [{ id: 1 }, 'two', 3]
+    writeFileSync(objectFile, JSON.stringify(objectValue))
+    writeFileSync(arrayFile, JSON.stringify(arrayValue))
+    writeFileSync(brokenFile, '{ not json')
+    writeFileSync(emptyFile, '')
+    // Guard the malformed fixture: a missing or accidentally valid file would make the
+    // "returns null" assertions below pass for the wrong reason.
+    check('malformed fixture exists', existsSync(brokenFile), brokenFile)
+    check('malformed fixture content is invalid JSON', (() => {
+      try { JSON.parse(readFileSync(brokenFile, 'utf8')); return false } catch (e) { return e instanceof SyntaxError }
+    })())
+    const fixtures = [
+      ['valid object', objectFile, objectValue],
+      ['valid array', arrayFile, arrayValue],
+      ['malformed JSON', brokenFile, null],
+      ['missing file', missingFile, null],
+    ]
+    for (const [label, file, expected] of fixtures) {
+      const syncValue = readJsonSync(file)
+      const asyncValue = await readJson(file)
+      eq(`readJson/readJsonSync agree on ${label}`, JSON.stringify(asyncValue), JSON.stringify(syncValue))
+      eq(`readJsonSync matches expected value for ${label}`, JSON.stringify(syncValue), JSON.stringify(expected))
+      eq(`readJson matches expected value for ${label}`, JSON.stringify(asyncValue), JSON.stringify(expected))
+    }
+    eq('readJsonSync parses a valid object', JSON.stringify(readJsonSync(objectFile)), JSON.stringify(objectValue))
+    eq('readJson parses a valid object', JSON.stringify(await readJson(objectFile)), JSON.stringify(objectValue))
+    eq('readJsonSync parses a valid array', JSON.stringify(readJsonSync(arrayFile)), JSON.stringify(arrayValue))
+    eq('readJson parses a valid array', JSON.stringify(await readJson(arrayFile)), JSON.stringify(arrayValue))
+    eq('readJsonSync returns null for malformed JSON', readJsonSync(brokenFile), null)
+    eq('readJson returns null for malformed JSON', await readJson(brokenFile), null)
+    eq('readJsonSync returns null for a missing file', readJsonSync(missingFile), null)
+    eq('readJson returns null for a missing file', await readJson(missingFile), null)
+    // Unreadable inputs: a directory path and an empty file both yield null, not a throw.
+    eq('readJsonSync returns null for a directory path', readJsonSync(jsonDir), null)
+    eq('readJson returns null for a directory path', await readJson(jsonDir), null)
+    eq('readJsonSync returns null for an empty file', readJsonSync(emptyFile), null)
+    eq('readJson returns null for an empty file', await readJson(emptyFile), null)
+  }
 
   // 2. Tarball integrity + traversal safety + PAX UTF-8 tests
   const sampleTar = buildUstar([
@@ -202,12 +299,12 @@ try {
   let altTgz = sampleTgz
   let port = 0
   const extraRoutes = new Map()
-  function addPackageRoute(name, version, entries) {
+  function addPackageRoute(name, version, entries, engines = { node: '>=20.0.0' }) {
     const tgz = gzipSync(buildUstar(entries))
     const integrity = 'sha512-' + createHash('sha512').update(tgz).digest('base64')
     extraRoutes.set(`/${name}/${version}`, {
       type: 'application/json',
-      body: JSON.stringify({ name, version, engines: { node: '>=20.0.0' }, dist: { tarball: `http://127.0.0.1:${port}/${name}-${version}.tgz`, integrity } }),
+      body: JSON.stringify({ name, version, engines, dist: { tarball: `http://127.0.0.1:${port}/${name}-${version}.tgz`, integrity } }),
     })
     extraRoutes.set(`/${name}-${version}.tgz`, { type: 'application/octet-stream', body: tgz })
   }
@@ -717,6 +814,44 @@ try {
   eq('none-mode reload evidence reports no entry identity', noneRes.reload?.entryIdentity, false)
   eq('none-mode reload evidence reports no timeout', noneRes.reload?.timeout, false)
   eq('none-mode reload evidence records no source', noneRes.reload?.first, 'none')
+
+  // Engine incompatibility is a declaration, not a runtime fact: a plain manual update is
+  // refused, auto never crosses it even with force, and an explicit manual force does.
+  const incompatDir = join(root, 'incompat-pkg')
+  createLocalBundle(incompatDir, 'incompat-pkg', '1.0.0')
+  addPackageRoute('incompat-pkg', '1.0.1', bundleTarballEntries('incompat-pkg', '1.0.1'), { node: '>=20.0.0', dsh: '>=0.2.1-rc.2 <0.4.0-0' })
+  const incompatItem = { name: 'incompat-pkg', title: 'Incompat', kind: 'link', localDirectory: incompatDir, installed: '1.0.0', latest: '1.0.1', status: 'outdated', enabled: true, hasLocalPatch: false }
+  const refusedRes = await applyUpdate({
+    ctx: mockHostCtx,
+    item: incompatItem,
+    mode: 'manual',
+    force: false,
+    registry: `http://127.0.0.1:${port}`,
+    store,
+    dshVersion: '2.0.29-next',
+  })
+  eq('incompatible engines refuse a plain manual update', refusedRes.ok, false)
+  check('incompatible refusal names the engine range', /does not satisfy/.test(refusedRes.reason || ''))
+  const autoForcedRes = await applyUpdate({
+    ctx: mockHostCtx,
+    item: incompatItem,
+    mode: 'auto',
+    force: true,
+    registry: `http://127.0.0.1:${port}`,
+    store,
+    dshVersion: '2.0.29-next',
+  })
+  eq('auto-update never crosses incompatible engines even with force', autoForcedRes.ok, false)
+  const forcedRes = await applyUpdate({
+    ctx: mockHostCtx,
+    item: incompatItem,
+    mode: 'manual',
+    force: true,
+    registry: `http://127.0.0.1:${port}`,
+    store,
+    dshVersion: '2.0.29-next',
+  })
+  eq('manual force crosses incompatible engines', forcedRes.ok, true)
 
   // 6. Client module load & registration contract
   const clientCode = readFileSync(new URL('./lib/client.js', import.meta.url), 'utf8')

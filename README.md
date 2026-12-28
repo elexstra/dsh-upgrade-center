@@ -41,6 +41,16 @@ Host 在 `webServer` 上注册前缀 `/api/upgrade-center`：
 node verify.mjs
 ```
 
+## 贡献
+
+提交前阅读 [AGENTS.md](AGENTS.md)：分支、验证、关联 Issue/讨论与 PR 约定都以该文件为准。
+
+推送前再跑一次公开安全扫描，必须零命中：
+
+```sh
+node scripts/check-public-safety.mjs --git --range origin/main..HEAD
+```
+
 ## 许可
 
 [MITNC-1.0 (MIT + NO CLAUDE License)](LICENSE)
