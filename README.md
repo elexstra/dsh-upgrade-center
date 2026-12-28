@@ -45,11 +45,17 @@ node verify.mjs
 
 提交前阅读 [AGENTS.md](AGENTS.md)：分支、验证、关联 Issue/讨论与 PR 约定都以该文件为准。
 
-推送前再跑一次公开安全扫描，必须零命中：
+## Public safety scan
 
-```sh
-node scripts/check-public-safety.mjs --git --range origin/main..HEAD
+Before pushing, run [`scripts/check-public-safety.mjs`](scripts/check-public-safety.mjs):
+
+```bash
+node scripts/check-public-safety.mjs --root .                    # working tree
+node scripts/check-public-safety.mjs --root . --git              # working tree + all history objects and commit messages
+node scripts/check-public-safety.mjs --range origin/main..HEAD   # history + the diff you are about to push
 ```
+
+The scan covers the working tree only by default. `--git` adds every reachable git object and commit message; `--range <range>` implies `--git` and also scans the added lines of that diff. Every mode fails closed on accidental private data, local paths, credentials, and runtime artifacts. Push only when the scan reports zero hits.
 
 ## 许可
 
