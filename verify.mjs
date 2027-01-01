@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 import { gzipSync } from 'node:zlib'
 import { createIdleMonitor } from './lib/idle.js'
-import { readDshRuntimeVersion } from './lib/index.js'
+import { createUpgradeController, readDshRuntimeVersion, scanProfile } from './lib/index.js'
 import { readJson, readJsonSync } from './lib/json.js'
 import { bumpKind, compareVersions, satisfiesRange } from './lib/semver.js'
 import { createUpgradeStore } from './lib/store.js'
@@ -166,6 +166,41 @@ try {
       readDshRuntimeVersion({ get: () => ({ installAnchor: join(emptyDir, 'package.json') }) }), '9.9.9-env')
     if (savedDshVersion === undefined) delete process.env.DSH_VERSION
     else process.env.DSH_VERSION = savedDshVersion
+  }
+
+  // 1b2. Scan resolves registry packages the way the runtime does: installation copy first.
+  {
+    const dshHome = join(root, 'scan-home')
+    const profileDir = join(dshHome, 'profiles', 'ScanTest')
+    const installDir = join(root, 'scan-install')
+    mkdirSync(join(installDir, 'node_modules', 'host-pkg'), { recursive: true })
+    writeFileSync(join(installDir, 'package.json'), JSON.stringify({ name: 'dsh-scan-install', version: '1.0.0', dependencies: { 'host-pkg': '2.0.0' } }))
+    writeFileSync(join(installDir, 'node_modules', 'host-pkg', 'package.json'), JSON.stringify({ name: 'host-pkg', version: '2.0.0' }))
+    mkdirSync(join(profileDir, 'node_modules', 'host-pkg'), { recursive: true })
+    mkdirSync(join(profileDir, 'node_modules', 'profile-pkg'), { recursive: true })
+    writeFileSync(join(profileDir, 'package.json'), JSON.stringify({ name: 'scan-profile', private: true, dependencies: { 'host-pkg': '1.0.0', 'profile-pkg': '1.0.0' } }))
+    writeFileSync(join(profileDir, 'node_modules', 'host-pkg', 'package.json'), JSON.stringify({ name: 'host-pkg', version: '1.0.0' }))
+    writeFileSync(join(profileDir, 'node_modules', 'profile-pkg', 'package.json'), JSON.stringify({ name: 'profile-pkg', version: '1.0.0' }))
+    const scanStore = createUpgradeStore(join(dshHome, 'upgrade-center'))
+    await scanStore.setAutoPackage('profile-pkg', true)
+    const scan = await scanProfile({
+      dshHome,
+      profile: 'ScanTest',
+      store: scanStore,
+      installAnchor: join(installDir, 'package.json'),
+      fetchLatest: async (name) => ({ status: 'ok', version: name === 'host-pkg' ? '3.0.0' : '1.1.0', dependencies: {}, engines: {} }),
+    })
+    const hostItem = scan.items.find((item) => item.name === 'host-pkg')
+    const profileItem = scan.items.find((item) => item.name === 'profile-pkg')
+    check('scan fixture succeeds', scan.ok === true, JSON.stringify(scan).slice(0, 200))
+    eq('scan resolves installation copy before profile copy', hostItem?.installed, '2.0.0')
+    eq('installation-provided package is bundled, not outdated', hostItem?.status, 'bundled')
+    eq('installation-provided package carries the installation gate', hostItem?.autoBlockedReason, 'installation')
+    eq('installation-provided package cannot be auto-updated', hostItem?.autoEligible, false)
+    eq('installation-provided package cannot toggle auto-update', hostItem?.canAutoToggle, false)
+    eq('scan keeps profile-owned registry package outdated', profileItem?.status, 'outdated')
+    eq('profile-owned registry package is auto-eligible when configured', profileItem?.autoEligible, true)
+    eq('scan summary counts bundled packages', scan.summary?.bundled, 1)
   }
 
   // 1c. Shared JSON reading (lib/json.js): a malformed or missing file yields null, a valid
@@ -853,6 +888,101 @@ try {
   })
   eq('manual force crosses incompatible engines', forcedRes.ok, true)
 
+  // 5b. Registry packages update through the DSH plugin manager's updateBundle API.
+  {
+    const regStore = createUpgradeStore(join(root, 'uc-registry'))
+    const registryItem = { name: 'reg-pkg', title: 'Registry', kind: 'registry', installed: '1.0.0', latest: '1.0.1', status: 'outdated', enabled: true, hasLocalPatch: false }
+    const calls = []
+    let legacyCalls = 0
+    const regCtx = {
+      get(svc) {
+        if (svc !== 'pluginManager') return null
+        return {
+          updateBundle: async (name, version) => {
+            calls.push([name, version])
+            return { from: '1.0.0', to: version, step: 'install', result: { changed: true, application: 'applied', stage: 'install', target: name } }
+          },
+          updatePackage: async () => { legacyCalls += 1; return {} },
+        }
+      },
+    }
+    const regRes = await applyUpdate({ ctx: regCtx, item: registryItem, mode: 'auto', force: false, registry: 'http://127.0.0.1:9', store: regStore })
+    eq('registry update succeeds through updateBundle', regRes.ok, true)
+    eq('registry update calls updateBundle with name and version', calls.length === 1 && calls[0][0] === 'reg-pkg' && calls[0][1] === '1.0.1', true)
+    eq('registry update never calls updatePackage', legacyCalls, 0)
+    const regState = await regStore.loadState()
+    eq('registry success records history', regState.history[0]?.ok === true && regState.history[0]?.mode === 'auto' && regState.history[0]?.to === '1.0.1', true)
+
+    const bundledCallCount = calls.length
+    const bundledRes = await applyUpdate({ ctx: regCtx, item: { ...registryItem, status: 'bundled', installationManaged: true }, mode: 'manual', force: true, registry: 'http://127.0.0.1:9', store: regStore })
+    check('installation-managed package is refused before updateBundle', bundledRes.ok === false && /installation/.test(bundledRes.reason || '') && calls.length === bundledCallCount)
+
+    const refuseCtx = {
+      get(svc) {
+        if (svc !== 'pluginManager') return null
+        return { updateBundle: async (name, version) => ({ from: '1.0.0', to: version, step: 'check', result: { changed: false, application: 'failed', stage: 'install', target: name, error: { code: 'invalid-spec', diagnostic: 'declares no semver version' } } }) }
+      },
+    }
+    const refused = await applyUpdate({ ctx: refuseCtx, item: { ...registryItem, latest: '1.0.2' }, mode: 'auto', force: false, registry: 'http://127.0.0.1:9', store: regStore })
+    eq('registry refusal reports the manager diagnostic', refused.reason, 'declares no semver version')
+    const refusedState = await regStore.loadState()
+    check('registry refusal records the failed version', Boolean(refusedState.failedVersions['reg-pkg']?.['1.0.2']))
+    eq('registry refusal records a failed history entry', refusedState.history[0]?.ok === false && refusedState.history[0]?.reason === 'declares no semver version', true)
+
+    const missing = await applyUpdate({ ctx: { get: () => null }, item: { ...registryItem, latest: '1.0.3' }, mode: 'auto', force: false, registry: 'http://127.0.0.1:9', store: regStore })
+    eq('missing pluginManager reports unavailable', missing.reason, 'pluginManager service unavailable')
+    const missingState = await regStore.loadState()
+    check('missing pluginManager records the attempt in history', missingState.history[0]?.ok === false && missingState.history[0]?.reason === 'pluginManager service unavailable')
+    check('missing pluginManager does not blacklist the version', !missingState.failedVersions['reg-pkg']?.['1.0.3'])
+
+    const throwing = await applyUpdate({ ctx: { get: () => ({ updateBundle: async () => { throw new Error('manager exploded') } }) }, item: { ...registryItem, latest: '1.0.4' }, mode: 'auto', force: false, registry: 'http://127.0.0.1:9', store: regStore })
+    eq('throwing updateBundle returns its error', throwing.reason, 'manager exploded')
+    const throwingState = await regStore.loadState()
+    check('throwing updateBundle records the attempt in history', throwingState.history[0]?.ok === false && throwingState.history[0]?.reason === 'manager exploded')
+    check('throwing updateBundle does not blacklist the version', !throwingState.failedVersions['reg-pkg']?.['1.0.4'])
+  }
+
+  // 5c. Failed auto cycles are logged once and cooled down instead of retrying every 30 seconds.
+  {
+    const ctlHome = join(root, 'ctl-home')
+    const ctlProfile = join(ctlHome, 'profiles', 'CtlProfile')
+    const ctlPkg = join(ctlProfile, 'node_modules', 'ctl-pkg')
+    mkdirSync(ctlPkg, { recursive: true })
+    mkdirSync(join(ctlHome, 'upgrade-center'), { recursive: true })
+    writeFileSync(join(ctlProfile, 'package.json'), JSON.stringify({ name: 'ctl-profile', private: true, dependencies: { 'ctl-pkg': '1.0.0' } }))
+    writeFileSync(join(ctlPkg, 'package.json'), JSON.stringify({ name: 'ctl-pkg', version: '1.0.0', meta: { title: 'Ctl' } }))
+    writeFileSync(join(ctlHome, 'upgrade-center', 'config.json'), JSON.stringify({ version: 1, autoCheckIntervalMs: 60000, idleGraceMs: 0, autoPackages: { 'ctl-pkg': true } }))
+    let managerCalls = 0
+    const warnings = []
+    const ctlCtx = {
+      on: () => () => {},
+      logger: { info: () => {}, warn: (line) => { warnings.push(line) } },
+      get(svc) {
+        if (svc === 'profileContext') return { installAnchor: join(root, 'ctl-install', 'package.json') }
+        if (svc === 'sessions') return { list: () => [] }
+        if (svc === 'agents') return { turnBoundaryOf: () => ({ openTurnStartSeq: null }) }
+        if (svc === 'pluginManager') {
+          return {
+            updateBundle: async (name, version) => {
+              managerCalls += 1
+              return { from: '1.0.0', to: version, step: 'install', result: { changed: false, application: 'cancelled', stage: 'install', target: name } }
+            },
+          }
+        }
+        return null
+      },
+    }
+    const controller = createUpgradeController(ctlCtx, {
+      dshHome: ctlHome,
+      fetchLatest: async () => ({ status: 'ok', version: '1.0.1', dependencies: {}, engines: {} }),
+    })
+    await controller.runAutoCycle()
+    eq('first auto cycle attempts the registry update through updateBundle', managerCalls, 1)
+    check('auto failure is logged as a warning', warnings.some((line) => line.includes('auto-update failed for ctl-pkg@1.0.1')), JSON.stringify(warnings))
+    await controller.runAutoCycle()
+    eq('second auto cycle within the cooldown does not retry', managerCalls, 1)
+  }
+
   // 6. Client module load & registration contract
   const clientCode = readFileSync(new URL('./lib/client.js', import.meta.url), 'utf8')
   let loadedModule = null
@@ -917,6 +1047,7 @@ try {
   eq('client tab id is upgrade-center', registeredTabs[0]?.opts?.id, 'upgrade-center')
   eq('client tab order is 60', registeredTabs[0]?.opts?.order, 60)
   const rendered = registeredTabs[0].comp({ t: (k) => k, openPackage: () => {} })
+  check('UpgradeTab source knows the bundled status', clientCode.includes("item.status === 'bundled'"))
   check('UpgradeTab renders element tree cleanly', Boolean(rendered && rendered.props?.['data-plugin-tab'] === 'upgrade-center'))
 } finally {
   if (server) server.close()

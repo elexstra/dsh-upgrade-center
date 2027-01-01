@@ -1,5 +1,12 @@
 # 更新日志
 
+## 未发版
+
+- 修复：registry 来源的插件此前永远无法更新。升级中心调用的是不存在的 `pluginManager.updatePackage`，现在改为 DSH 插件管理器实际提供的 `updateBundle(name, version)`；`pluginManager` 不可用或调用抛错时也会写入最近更新记录，不再静默失败。
+- 变更：扫描按 DSH 运行时的「安装副本优先」解析包目录；由安装提供的包（如 `@deepseek-ai/dsh-experimental-forge-github`、`@deepseek-ai/dsh-experimental-subagent-oar`）以安装副本版本显示并标为「随宿主更新」，不再算作可升级项，也不显示更新/回滚/自动更新开关。
+- 修复：自动更新失败后在 `autoCheckIntervalMs` 内不再重复尝试，并记录失败日志。
+- 新增：`verify.mjs` 覆盖 registry 更新走 `updateBundle`、失败落账、安装优先扫描与失败冷却。
+
 ## 0.3.1 — 2026-12-20
 
 - 修复：大体积插件（如 56 MB 的开机套件）手动更新必然失败。下载超时原来是从请求开始算的 30 秒整体上限，改为空闲超时（收到数据就重新计时）并加 10 分钟总预算，慢网也能下完，真正卡死仍会中止。
