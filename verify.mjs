@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 import vm from 'node:vm'
 import { gzipSync } from 'node:zlib'
 import { createIdleMonitor } from './lib/idle.js'
-import { createUpgradeController, readDshRuntimeVersion, scanProfile } from './lib/index.js'
+import { createUpgradeController, readDshRuntimeVersion, scanProfile, scheduleAutoChecks } from './lib/index.js'
 import { readJson, readJsonSync } from './lib/json.js'
 import { bumpKind, compareVersions, satisfiesRange } from './lib/semver.js'
 import { createUpgradeStore } from './lib/store.js'
@@ -981,6 +981,141 @@ try {
     check('auto failure is logged as a warning', warnings.some((line) => line.includes('auto-update failed for ctl-pkg@1.0.1')), JSON.stringify(warnings))
     await controller.runAutoCycle()
     eq('second auto cycle within the cooldown does not retry', managerCalls, 1)
+  }
+
+  // 5d. Hot-reloaded auto-check timers and registry updates escape dsh-hmr's AsyncLocalStorage transaction.
+  {
+    const hmrExec = new AsyncLocalStorage()
+    let exclusiveCalls = 0
+    let storeInsideExclusive = null
+    const realStyleHmr = {
+      executing: hmrExec,
+      runExclusive(operation) {
+        if (hmrExec.getStore()) return Promise.reject(new Error('HMR transactions cannot be nested'))
+        exclusiveCalls += 1
+        return hmrExec.run(true, async () => {
+          storeInsideExclusive = hmrExec.getStore()
+          return operation()
+        })
+      },
+    }
+    const hmrCtx = {
+      get(svc) {
+        if (svc === 'hmr') return realStyleHmr
+        if (svc === 'pluginManager') {
+          return {
+            async updateBundle(name, version) {
+              try {
+                await realStyleHmr.runExclusive(async () => {})
+                return { from: '1.0.0', to: version, step: 'install', result: { changed: true, application: 'applied', stage: 'install', target: name } }
+              } catch (error) {
+                return { from: '1.0.0', to: version, step: 'remove', result: { changed: false, application: 'failed', stage: 'remove', target: name, error: { code: 'operation-error', diagnostic: error.message } } }
+              }
+            },
+          }
+        }
+        return null
+      },
+    }
+
+    // Timers registered during an HMR reload (executing === true) must run outside executing.
+    const observedStores = []
+    let stopTimers = () => {}
+    await new Promise((resolveDone) => {
+      hmrExec.run(true, () => {
+        stopTimers = scheduleAutoChecks(hmrCtx, () => {
+          observedStores.push(hmrExec.getStore())
+          if (observedStores.length >= 2) {
+            stopTimers()
+            resolveDone()
+          }
+        }, { initialDelayMs: 5, retryIntervalMs: 12 })
+      })
+    })
+    stopTimers()
+    eq('scheduleAutoChecks fires both initial and interval timers', observedStores.length >= 2, true)
+    eq('initial timer created inside HMR reload escapes executing store', observedStores[0], undefined)
+    eq('interval timer created inside HMR reload escapes executing store', observedStores[1], undefined)
+
+    // Registry update invoked from an already-leaked timer still escapes executing and enters runExclusive.
+    const hmrRegStore = createUpgradeStore(join(root, 'uc-hmr-registry'))
+    const leakedRegRes = await new Promise((resolveDrive) => {
+      hmrExec.run(true, () => {
+        setTimeout(() => {
+          resolveDrive(applyUpdate({
+            ctx: hmrCtx,
+            item: { name: 'hmr-reg-pkg', title: 'HmrReg', kind: 'registry', installed: '1.0.0', latest: '1.1.0', status: 'outdated', enabled: true, hasLocalPatch: false },
+            mode: 'auto',
+            force: false,
+            registry: 'http://127.0.0.1:9',
+            store: hmrRegStore,
+          }))
+        }, 5)
+      })
+    })
+    eq('registry update from leaked HMR context succeeds via updateBundle', leakedRegRes.ok, true)
+    eq('registry update entered hmr.runExclusive cleanly', exclusiveCalls, 1)
+    eq('reconcile-style check inside runExclusive sees executing === true', storeInsideExclusive, true)
+    const hmrRegState = await hmrRegStore.loadState()
+    check('escaped registry update records no failedVersion', !hmrRegState.failedVersions['hmr-reg-pkg']?.['1.1.0'])
+
+    // Link update from a leaked timer with real-style hmr.executing also serializes through runExclusive.
+    const hmrLinkDir = join(root, 'hmr-link-pkg')
+    createLocalBundle(hmrLinkDir, 'hmr-link-pkg', '1.0.0')
+    addPackageRoute('hmr-link-pkg', '1.0.1', bundleTarballEntries('hmr-link-pkg', '1.0.1'))
+    const linkExclusiveBefore = exclusiveCalls
+    const leakedLinkRes = await new Promise((resolveDrive) => {
+      hmrExec.run(true, () => {
+        setTimeout(() => {
+          resolveDrive(applyUpdate({
+            ctx: {
+              on: () => () => {},
+              get(svc) {
+                if (svc === 'hmr') return realStyleHmr
+                if (svc === 'loader') return { entries: () => [makeVersionEntry('hmr-link-pkg', hmrLinkDir)] }
+                return null
+              },
+            },
+            item: { name: 'hmr-link-pkg', title: 'HmrLink', kind: 'link', localDirectory: hmrLinkDir, installed: '1.0.0', latest: '1.0.1', status: 'outdated', enabled: true, hasLocalPatch: false },
+            mode: 'manual',
+            force: true,
+            registry: `http://127.0.0.1:${port}`,
+            store: hmrRegStore,
+            reloadTimeoutMs: 150,
+          }))
+        }, 5)
+      })
+    })
+    eq('link update from leaked HMR context succeeds', leakedLinkRes.ok, true)
+    eq('link update serialized through hmr.runExclusive instead of bypassing it', exclusiveCalls, linkExclusiveBefore + 1)
+
+    // Even if a host hides hmr.executing and updateBundle still fails with HMR nesting, do not blacklist the version.
+    const opaqueHmrCtx = {
+      get(svc) {
+        if (svc !== 'pluginManager') return null
+        return {
+          updateBundle: async (name, version) => ({
+            from: '1.0.0',
+            to: version,
+            step: 'remove',
+            result: { changed: false, application: 'failed', stage: 'remove', target: name, error: { code: 'operation-error', diagnostic: 'HMR transactions cannot be nested' } },
+          }),
+        }
+      },
+    }
+    const nestedFailRes = await applyUpdate({
+      ctx: opaqueHmrCtx,
+      item: { name: 'hmr-reg-pkg', title: 'HmrReg', kind: 'registry', installed: '1.0.0', latest: '1.2.0', status: 'outdated', enabled: true, hasLocalPatch: false },
+      mode: 'auto',
+      force: false,
+      registry: 'http://127.0.0.1:9',
+      store: hmrRegStore,
+    })
+    eq('opaque HMR nesting error returns ok false', nestedFailRes.ok, false)
+    eq('opaque HMR nesting error preserves diagnostic', nestedFailRes.reason, 'HMR transactions cannot be nested')
+    const opaqueState = await hmrRegStore.loadState()
+    check('opaque HMR nesting error is recorded in history', opaqueState.history[0]?.ok === false && opaqueState.history[0]?.reason === 'HMR transactions cannot be nested')
+    check('opaque HMR nesting error does not blacklist version in failedVersions', !opaqueState.failedVersions['hmr-reg-pkg']?.['1.2.0'])
   }
 
   // 6. Client module load & registration contract
