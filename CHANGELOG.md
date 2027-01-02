@@ -2,6 +2,7 @@
 
 ## 未发版
 
+- 修复：升级中心自身被 `dsh-hmr` 热重载后，后台定时检查器会继承 HMR 事务的 `AsyncLocalStorage` 上下文，导致 `registry` 插件调用 `pluginManager.updateBundle` 时报 `HMR transactions cannot be nested` 并把目标版本永久写入 `failedVersions` 黑名单。现在定时器注册与 `updateBundle` 调用都会脱离 `hmr.executing` 上下文，且瞬态 HMR 锁嵌套错误不再写入永久失败黑名单。
 - 修复：registry 来源的插件此前永远无法更新。升级中心调用的是不存在的 `pluginManager.updatePackage`，现在改为 DSH 插件管理器实际提供的 `updateBundle(name, version)`；`pluginManager` 不可用或调用抛错时也会写入最近更新记录，不再静默失败。
 - 变更：扫描按 DSH 运行时的「安装副本优先」解析包目录；由安装提供的包（如 `@deepseek-ai/dsh-experimental-forge-github`、`@deepseek-ai/dsh-experimental-subagent-oar`）以安装副本版本显示并标为「随宿主更新」，不再算作可升级项，也不显示更新/回滚/自动更新开关。
 - 修复：自动更新失败后在 `autoCheckIntervalMs` 内不再重复尝试，并记录失败日志。
